@@ -1,28 +1,51 @@
 const { codegen } = require("@graphql-codegen/core");
-const { buildSchema, printSchema, parse } = require("graphql");
-const fs = require("fs");
+const { printSchema, parse } = require("graphql");
 const typescriptPlugin = require("@graphql-codegen/typescript");
 
-module.exports = async function (schemaFile, outputFile) {
-  const schema = buildSchema(fs.readFileSync(schemaFile).toString());
-  const config = {
-    documents: [],
-    config: {},
-    // used by a plugin internally, although the 'typescript' plugin currently
-    // returns the string output, rather than writing to a file
-    filename: outputFile,
-    schema: parse(printSchema(schema)),
-    plugins: [
-      // Each plugin should be an object
-      {
-        typescript: {}, // Here you can pass configuration to the plugin
-      },
-    ],
-    pluginMap: {
-      typescript: typescriptPlugin,
-    },
-  };
+/** List the { name, isType } of everything exported by the generated types */
+const listExports = (code) =>
+  [...code.matchAll(/^export (type|enum) (\w+)/gm)].map(([, kind, name]) => ({
+    name,
+    isType: kind === "type",
+  }));
 
-  const output = await codegen(config);
-  fs.writeFileSync(outputFile, output);
+const hasDuplicates = (names) => new Set(names).size !== names.length;
+
+/** Whether two types, or two values of an enum, ended up with the same name */
+const hasCollisions = (code) =>
+  hasDuplicates(listExports(code).map(({ name }) => name)) ||
+  [...code.matchAll(/^export enum \w+ \{\n([^]*?)^\}/gm)].some(([, body]) =>
+    hasDuplicates(
+      [...body.matchAll(/^  (\S+) = /gm)].map(([, member]) => member)
+    )
+  );
+
+/**
+ * Generate the TypeScript types of the schema
+ * @returns code: contents of the types file
+ * @returns exports: list of { name, isType }
+ */
+module.exports = async function generateTypes(schema) {
+  const document = parse(printSchema(schema));
+
+  /* Names are converted to PascalCase by default, which can make different
+     names equal (`user` and `User`). Only then, use the ones in the schema, and
+     as a last resort add a prefix to avoid the plugin's own helper types. */
+  const attempts = [
+    {},
+    { namingConvention: "keep" },
+    { namingConvention: "keep", typesPrefix: "Gql_" },
+  ];
+  for (const config of attempts) {
+    const code = await codegen({
+      documents: [],
+      config: {},
+      filename: "types.ts",
+      schema: document,
+      plugins: [{ typescript: config }],
+      pluginMap: { typescript: typescriptPlugin },
+    });
+    if (!hasCollisions(code)) return { code, exports: listExports(code) };
+  }
+  throw new Error("The schema has types whose names cannot be told apart");
 };
