@@ -1,337 +1,261 @@
-const fs = require("fs-extra");
-const { importSchema } = require("graphql-import");
-const { parse } = require("graphql");
-const { buildASTSchema } = require("graphql/utilities");
-const json = require("json-keys-sort");
+const {
+  getNamedType,
+  isAbstractType,
+  isCompositeType,
+  isInterfaceType,
+  isObjectType,
+  isRequiredArgument,
+} = require("graphql");
+const { uniqueName, compareNames } = require("./names");
 
-class GenerateFragments {
-  config;
-  fragmentsExtensionConfig;
-  projectName;
-  project;
+const VARIANT = {
+  DEFAULT: "", // relations are expanded one level
+  NO_RELATIONS: "NoNesting", // no relations at all
+  DEEP: "DeepNesting", // relations are expanded until they form a cycle
+};
 
-  processFragments(schemaPath, outputPath, fileName) {
-    const extension = "js";
+const rootTypesOf = (schema) =>
+  new Set(
+    [
+      schema.getQueryType(),
+      schema.getMutationType(),
+      schema.getSubscriptionType(),
+    ].filter(Boolean)
+  );
 
-    const schema = schemaPath;
+/** Directus adds a `<field>_func: <type>_functions` helper to many fields. */
+const isDirectusHelper = (field) =>
+  field.name.endsWith("_func") &&
+  getNamedType(field.type).name.endsWith("_functions");
 
-    const schemaContents = importSchema(schema);
-    const fragments = this.makeFragments(schemaContents, extension);
+/**
+ * Group the types that can reach each other (Tarjan's algorithm).
+ * @param edges Map of each type to the types its fields lead to
+ * @returns Map of each type to the id of its group
+ */
+const findCycles = (edges) => {
+  const index = new Map();
+  const low = new Map();
+  const group = new Map();
+  const stack = [];
 
-    fs.mkdirpSync(outputPath);
-    fs.writeFileSync(outputPath + "/" + fileName, fragments, { flag: "w" });
-  }
-
-  indentedLine(level) {
-    let line = "\n";
-    for (let i = 0; i < level; i++) {
-      line += "  ";
+  const visit = (type) => {
+    index.set(type, index.size);
+    low.set(type, index.get(type));
+    stack.push(type);
+    for (const next of edges.get(type)) {
+      if (!index.has(next)) visit(next);
+      if (!group.has(next)) {
+        low.set(type, Math.min(low.get(type), low.get(next)));
+      }
     }
-    return line;
-  }
-
-  fragmentType = {
-    DEFAULT: "",
-    NO_RELATIONS: "NoNesting",
-    DEEP: "DeepNesting",
+    if (low.get(type) === index.get(type)) {
+      let member;
+      do {
+        member = stack.pop();
+        group.set(member, index.get(type));
+      } while (member !== type);
+    }
   };
 
-  makeFragments(schemaContents, generator) {
-    const document = parse(schemaContents, { noLocation: true });
-    const ast = buildASTSchema(document);
+  for (const type of edges.keys()) {
+    if (!index.has(type)) visit(type);
+  }
+  return group;
+};
 
-    const typeNames = Object.keys(ast.getTypeMap())
-      .filter((typeName) => ast.getType(typeName) !== undefined)
-      .filter(
-        (typeName) =>
-          ast.getType(typeName).constructor.name === "GraphQLObjectType"
+/**
+ * Generate the fragments of every object, interface and union type.
+ * @returns code: contents of the fragments file
+ * @returns names: Map of type name to the name of its default fragment
+ */
+module.exports = function generateFragments(schema) {
+  const rootTypes = rootTypesOf(schema);
+
+  /* A fragment has no way to provide arguments, so a field that requires them
+     cannot be selected. Root types have no fragment: they contain every
+     operation of the API. */
+  const isSelectable = (field) =>
+    !field.args.some(isRequiredArgument) &&
+    !rootTypes.has(getNamedType(field.type)) &&
+    !isDirectusHelper(field);
+
+  const fieldsOf = (type) =>
+    Object.values(type.getFields()).filter(isSelectable);
+
+  /**
+   * Split the fields of a type in the ones it has itself, and the ones that
+   * need an inline fragment because they belong to one of its members.
+   */
+  const describe = (type) => {
+    const own = isObjectType(type) || isInterfaceType(type) ? fieldsOf(type) : [];
+    if (!isAbstractType(type)) return { own, members: [] };
+
+    const inherited = isInterfaceType(type) ? type.getFields() : {};
+    const members = schema
+      .getPossibleTypes(type)
+      .filter((member) => !rootTypes.has(member))
+      .map((member) => ({
+        member,
+        fields: fieldsOf(member).filter((field) => !(field.name in inherited)),
+      }));
+    return { own, members };
+  };
+
+  const isUnusedDirectusType = (() => {
+    const used = new Set();
+    for (const type of Object.values(schema.getTypeMap())) {
+      if (!isObjectType(type) && !isInterfaceType(type)) continue;
+      if (type.name.startsWith("__")) continue;
+      const fields = rootTypes.has(type)
+        ? Object.values(type.getFields())
+        : fieldsOf(type);
+      fields.forEach((field) => used.add(getNamedType(field.type)));
+    }
+    return (type) => type.name.endsWith("_functions") && !used.has(type);
+  })();
+
+  const types = Object.values(schema.getTypeMap())
+    .filter(isCompositeType)
+    .filter((type) => !type.name.startsWith("__"))
+    .filter((type) => !rootTypes.has(type))
+    .filter((type) => !isUnusedDirectusType(type))
+    .sort((a, b) => compareNames(a.name, b.name));
+
+  const descriptions = new Map(types.map((type) => [type, describe(type)]));
+
+  const edges = new Map(
+    types.map((type) => {
+      const { own, members } = descriptions.get(type);
+      const children = [...own, ...members.flatMap(({ fields }) => fields)]
+        .map((field) => getNamedType(field.type))
+        .filter(isCompositeType);
+      return [type, new Set(children)];
+    })
+  );
+  const cycles = findCycles(edges);
+
+  /* Default fragments choose their name first, as those are the ones used by
+     the operations. */
+  const taken = new Set();
+  const fragmentNames = {};
+  for (const variant of Object.values(VARIANT)) {
+    fragmentNames[variant] = new Map(
+      types.map((type) => [type, uniqueName(type.name + variant, taken)])
+    );
+  }
+
+  /* GraphQL forbids fragments that end up including themselves. The default
+     variant only includes the one without relations, so it is always a safe way
+     out of a cycle. */
+  const childVariant = (type, child, variant) => {
+    if (variant === VARIANT.DEFAULT || type === child) {
+      return VARIANT.NO_RELATIONS;
+    }
+    return cycles.get(type) === cycles.get(child)
+      ? VARIANT.DEFAULT
+      : VARIANT.DEEP;
+  };
+
+  const buildFragment = (type, variant) => {
+    const { own, members } = descriptions.get(type);
+    const dependencies = new Set();
+
+    const print = (field, indent, alias) => {
+      const label = alias ? `${alias}: ${field.name}` : field.name;
+      const child = getNamedType(field.type);
+      if (!isCompositeType(child)) return [`${indent}${label}`];
+
+      const spread =
+        fragmentNames[childVariant(type, child, variant)].get(child);
+      dependencies.add(spread);
+      return [`${indent}${label} {`, `${indent}  ...${spread}`, `${indent}}`];
+    };
+
+    const isIncluded = (field) =>
+      variant !== VARIANT.NO_RELATIONS ||
+      !isCompositeType(getNamedType(field.type));
+
+    const lines = own
+      .filter(isIncluded)
+      .flatMap((field) => print(field, "  "));
+
+    /* Without __typename there is no telling which member was returned. It is
+       also the only field guaranteed to exist when there is nothing else. */
+    if (isAbstractType(type) || lines.length === 0) {
+      lines.unshift("  __typename");
+    }
+
+    /* Fields with the same name in different members must have the same type.
+       When they do not, each one gets an alias: `<Member>_<field>`. */
+    const included = members.map(({ member, fields }) => ({
+      member,
+      fields: fields.filter(isIncluded),
+    }));
+    const typesByName = new Map();
+    const responseNames = new Set(own.map((field) => field.name));
+    for (const field of included.flatMap(({ fields }) => fields)) {
+      responseNames.add(field.name);
+      if (!typesByName.has(field.name)) typesByName.set(field.name, new Set());
+      typesByName.get(field.name).add(String(field.type));
+    }
+    for (const { member, fields } of included) {
+      if (fields.length === 0) continue;
+      lines.push(`  ... on ${member.name} {`);
+      for (const field of fields) {
+        const alias =
+          typesByName.get(field.name).size > 1
+            ? uniqueName(`${member.name}_${field.name}`, responseNames)
+            : undefined;
+        lines.push(...print(field, "    ", alias));
+      }
+      lines.push("  }");
+    }
+
+    const name = fragmentNames[variant].get(type);
+    return {
+      name,
+      dependencies,
+      code: `fragment ${name} on ${type.name} {\n${lines.join("\n")}\n}\n`,
+    };
+  };
+
+  const fragments = new Map(
+    types
+      .flatMap((type) =>
+        Object.values(VARIANT).map((variant) => buildFragment(type, variant))
       )
-      .filter((typeName) => !typeName.startsWith("__"))
-      .filter((typeName) => typeName !== ast.getQueryType().name)
-      .filter((typeName) =>
-        ast.getMutationType() ? typeName !== ast.getMutationType().name : true
-      )
-      .filter((typeName) =>
-        ast.getSubscriptionType()
-          ? typeName !== ast.getSubscriptionType().name
-          : true
-      )
-      .sort((a, b) =>
-        ast.getType(a).constructor.name < ast.getType(b).constructor.name
-          ? -1
-          : 1
-      );
+      .sort((a, b) => compareNames(a.name, b.name))
+      .map((fragment) => [fragment.name, fragment])
+  );
 
-    // console.log(typeNames)
-
-    const standardFragments = typeNames
-      .map((typeName) => {
-        const type = ast.getType(typeName);
-        const { name } = type;
-
-        const fields = this.generateFragments(type, ast);
-        if (fields.length === 0) return null;
-        return {
-          name,
-          fragment: `fragment ${name} on ${name} {
-  ${fields.join(this.indentedLine(1))}
-}
-`,
-        };
-      })
-      .filter((frag) => frag != null);
-
-    const noRelationsFragments = typeNames
-      .map((typeName) => {
-        const type = ast.getType(typeName);
-        const { name } = type;
-
-        const fields = this.generateFragments(
-          type,
-          ast,
-          this.fragmentType.NO_RELATIONS
-        );
-        if (fields.length === 0) return null;
-
-        return {
-          name,
-          fragment: `fragment ${name}${
-            this.fragmentType.NO_RELATIONS
-          } on ${name} {
-  ${fields.join(this.indentedLine(1))}
-}
-`,
-        };
-      })
-      .filter((frag) => frag != null);
-
-
-    const deepFragments = typeNames
-      .map((typeName) => {
-        const type = ast.getType(typeName);
-        const { name } = type;
-
-        const fields = this.generateFragments(
-          type,
-          ast,
-          this.fragmentType.DEEP
-        );
-        if (fields.length === 0) return null;
-        return {
-          name,
-          fragment: `fragment ${name}${this.fragmentType.DEEP} on ${name} {
-  ${fields.join(this.indentedLine(1))}
-}
-`,
-        };
-      })
-      .filter((frag) => frag != null);
-
-    if (generator === "js") {
-      const lines = {};
-      const exported = {};
-
-      standardFragments
-        .filter(({ name }) => !name.endsWith("_functions"))
-        .forEach(({ name, fragment }) => {
-          lines[name.toLowerCase()] = `const __${name} = \`${fragment}\``;
-          exported[name] = [`\${__${name}}`];
-        });
-
-      noRelationsFragments
-        .filter(({ name }) => !name.endsWith("_functions"))
-        .forEach(({ name, fragment }) => {
-          lines[
-            `${name}${this.fragmentType.NO_RELATIONS}`.toLowerCase()
-          ] = `const __${name}${this.fragmentType.NO_RELATIONS} = \`${fragment}\``;
-          exported[`${name}${this.fragmentType.NO_RELATIONS}`] = [
-            `\${__${name}${this.fragmentType.NO_RELATIONS}}`,
-          ];
-        });
-
-      deepFragments
-        .filter(({ name }) => !name.endsWith("_functions"))
-        .forEach(({ name, fragment }) => {
-          lines[
-            `${name}${this.fragmentType.DEEP}`.toLowerCase()
-          ] = `const __${name}${this.fragmentType.DEEP} = \`${fragment}\``;
-          exported[`${name}${this.fragmentType.DEEP}`] = [
-            `\${__${name}${this.fragmentType.DEEP}}`,
-          ];
-        });
-
-      const sortedLines = json.sort(lines, true);
-      const sortedExported = json.sort(exported, true);
-
-      //Finally build the export version... for each entry, we need to track all the inner fragments.
-      const exportKeys = Object.keys(sortedExported);
-      for (let i = 0; i < exportKeys.length; i++) {
-        const rawKey = exportKeys[i];
-        const key = exportKeys[i].toLowerCase();
-
-        const results = this.__getFragmentNames(key, lines[key], lines);
-        sortedExported[rawKey].push(...results);
-        sortedExported[rawKey] = [...new Set(sortedExported[rawKey])];
-      }
-
-      return `
-${Object.values(sortedLines).join("\n\n")}
-
-${Object.keys(sortedExported)
-  .map((k) => {
-    return `export const ${k} = \`
-${sortedExported[k].join("\n")}
-\``;
-  })
-  .join("\n\n")}
-
-`.trim();
+  /** The fragment itself and all the ones it needs, each of them once. */
+  const withDependencies = (name) => {
+    /* A Set can grow while it is being iterated */
+    const found = new Set([name]);
+    for (const current of found) {
+      fragments.get(current).dependencies.forEach((dep) => found.add(dep));
     }
-  }
+    return [...found];
+  };
 
-  __getFragmentNames(key, codeBlock, lines) {
-    let results = [];
-    const newLines = JSON.parse(JSON.stringify(lines));
-    delete newLines[key];
+  const constants = [...fragments.values()].map(
+    ({ name, code }) => `const __${name} = \`${code}\``
+  );
+  const exported = [...fragments.keys()].map(
+    (name) =>
+      `export const ${name} = \`\n${withDependencies(name)
+        .map((dep) => `\${__${dep}}`)
+        .join("\n")}\n\``
+  );
 
-    if (codeBlock && codeBlock.includes("...")) {
-      let withDependencies = codeBlock
-        .split("\n")
-        .filter((r) => r.includes("..."))
-        .map((r) => r.replace("...", "").trim())
-        .filter((v) => v.toLowerCase() != key.toLowerCase());
-      withDependencies = [...new Set(withDependencies)];
-
-      //now, recursively we want to find the '...' entries in these fragments too.
-      withDependencies.forEach((depName) => {
-        results.push(
-          ...this.__getFragmentNames(
-            depName.toLowerCase(),
-            lines[depName.toLowerCase()],
-            newLines
-          )
-        );
-      });
-
-      results.push(...withDependencies.map((r) => `\${__${r}}`));
-    }
-
-    return [...new Set(results)];
-  }
-
-  generateFragments(type, ast, fragmentType = this.fragmentType.DEFAULT) {
-    const name = type.name;
-    const fields = type.getFields();
-    const fragmentFields = Object.keys(fields)
-      .filter((field) => !field.endsWith("_func"))
-      .map((field) => {
-        return this.printField(
-          name,
-          type,
-          field,
-          fields[field],
-          ast,
-          fragmentType
-        );
-      })
-      // Some fields should not be printed, ie. fields with relations.
-      // Remove those from the output by returning null from printField.
-      .filter((field) => field != null);
-    return fragmentFields;
-  }
-  printField(name, type, fieldName, field, ast, fragmentType, indent = 1) {
-    let constructorName =
-      field.type.constructor.name && field.type.constructor.name;
-
-    if (
-      fragmentType === this.fragmentType.NO_RELATIONS &&
-      (constructorName === "GraphQLList" ||
-        constructorName === "GraphQLObjectType")
-    ) {
-      return null;
-    }
-
-    if (constructorName === "Object")
-      constructorName =
-        (field.type.name &&
-          ast.getType(field.type.name.value).constructor.name) ||
-        null;
-
-    if (constructorName === "GraphQLList") {
-      field =
-        (field.astNode.type.type.type && field.astNode.type.type.type) ||
-        (field.astNode.type.type && field.astNode.type.type) ||
-        null;
-
-      if (field === null) {
-        throw new Error(`Schema malformed - list`);
-      }
-      constructorName = ast.getType(field.name.value).constructor.name;
-    }
-
-    if (constructorName === "GraphQLNonNull" || field.kind === "NonNullType") {
-      field = (field.astNode.type && field.astNode.type) || field.type;
-      constructorName =
-        (field.type.name &&
-          ast.getType(field.type.name.value).constructor.name) ||
-        null;
-      if (constructorName === null) {
-        field = (field.type && field.type) || null;
-        constructorName =
-          (field.type.name &&
-            ast.getType(field.type.name.value).constructor.name) ||
-          null;
-      }
-    }
-
-    if (
-      constructorName === "GraphQLScalarType" ||
-      constructorName === "GraphQLEnumType"
-    ) {
-      return fieldName;
-    }
-
-    if (constructorName === "GraphQLObjectType") {
-      let typeName = null;
-
-      typeName =
-        (field.name && field.name.value) ||
-        (field.type.name.value && field.type.name.value) ||
-        field.type.name;
-
-      if (fragmentType === this.fragmentType.NO_RELATIONS) {
-        return (
-          fieldName +
-          " {" +
-          `${Object.values(type.getFields())
-            .map((v) => this.indentedLine(indent + 1) + v.name)
-            .join("")}` +
-          this.indentedLine(indent) +
-          "}"
-        );
-      }
-
-      return (
-        fieldName +
-        " {" +
-        this.indentedLine(indent + 1) +
-        "..." +
-        `${
-          name === typeName
-            ? typeName + this.fragmentType.NO_RELATIONS
-            : (fragmentType === this.fragmentType.DEEP &&
-                typeName + this.fragmentType.DEEP) ||
-              (fragmentType === this.fragmentType.DEFAULT &&
-                typeName + this.fragmentType.NO_RELATIONS) ||
-              typeName + this.fragmentType.DEFAULT
-        }` +
-        this.indentedLine(indent) +
-        "}"
-      );
-    }
-
-    return null;
-  }
-}
-
-module.exports = GenerateFragments;
+  return {
+    code: `${[...constants, ...exported].join("\n\n") || "export {};"}\n`,
+    names: new Map(
+      types.map((type) => [
+        type.name,
+        fragmentNames[VARIANT.DEFAULT].get(type),
+      ])
+    ),
+  };
+};
